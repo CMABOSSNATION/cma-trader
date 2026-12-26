@@ -16,7 +16,9 @@ function rsi(x, n = 14) {
   return gain + loss ? (100 * gain) / (gain + loss) : 50;
 }
 
-export function signal(rows) { // Binance klines
+export const FILTERS = ["trend", "momentum", "volume", "bollinger", "volatility"];
+
+export function signal(rows, use = FILTERS) { // Binance klines
   const close = rows.map((r) => +r[4]), volume = rows.map((r) => +r[5]);
   if (close.length < 150) return { action: "HOLD", reasons: ["not enough history"] };
   const price = close.at(-1);
@@ -34,11 +36,11 @@ export function signal(rows) { // Binance klines
   const up = fast.at(-1) > slow.at(-1) || (price > avg && avg > avgBefore);
   const momentum = (strength > 50 && strength < 70) || hist > 0;
   const reasons = [];
-  if (!up) reasons.push("no trend support");
-  if (!momentum) reasons.push("no momentum");
-  if (volume.at(-1) <= sma(volume, 20)) reasons.push("low volume");
-  if (price > mid + 2 * sd) reasons.push("above upper Bollinger band");
-  if (atr > 2 * sma(range, 100)) reasons.push("volatility too high");
+  if (use.includes("trend") && !up) reasons.push("no trend support");
+  if (use.includes("momentum") && !momentum) reasons.push("no momentum");
+  if (use.includes("volume") && volume.at(-1) <= sma(volume, 20)) reasons.push("low volume");
+  if (use.includes("bollinger") && price > mid + 2 * sd) reasons.push("above upper Bollinger band");
+  if (use.includes("volatility") && atr > 2 * sma(range, 100)) reasons.push("volatility too high");
   if (fast.at(-1) < slow.at(-1) && price < avg && strength < 45 && hist < 0)
     return { action: "SELL", reasons: ["all direction indicators negative"] };
   if (reasons.length) return { action: "HOLD", reasons };

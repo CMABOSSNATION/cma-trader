@@ -1,9 +1,18 @@
 // The trading engine: one Durable Object, so only one action runs at a time.
 import { api, floor, hmac } from "./binance.js";
-import { signal } from "./strategy.js";
+import { signal, FILTERS } from "./strategy.js";
+import { backtest } from "./backtest.js";
+import { trendSignal } from "./rules.js";
+import { history, study } from "./research.js";
+const COINS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT"];
+const CHOICES = ["breakout", "sma100", "cross", "classic"];
 
 export const SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT"];
-const LIMITS = { risk: 0.005, maxUsdt: 100, maxOpen: 3, dailyLoss: 0.02, losses: 3, cooldown: 3600e3 };
+const LIMITS = { losses: 3, cooldown: 3600e3 };
+// [default, min, max] for settings edited on the dashboard
+const RANGES = { risk: [0.5, 0.1, 2], maxUsdt: [100, 10, 1000], maxOpen: [3, 1, 3], dailyLoss: [2, 0.5, 5] };
+const defaults = () => ({ ...Object.fromEntries(Object.entries(RANGES).map(([k, v]) => [k, v[0]])),
+  pairs: SYMBOLS, strategies: FILTERS, rule: "breakout" });
 const FEE = 0.001;
 const fresh = () => ({ mode: "off", halted: "", positions: {}, history: [], signals: {},
   seen: {}, log: [], failures: [] });
@@ -30,6 +39,7 @@ export class Bot {
 
   async handle(request) {
     this.s = (await this.storage.get("s")) || fresh();
+    this.s.cfg = { ...defaults(), ...this.s.cfg };
     const path = new URL(request.url).pathname;
     const body = request.method === "POST" ? await request.json() : {};
     try {
@@ -55,6 +65,19 @@ export class Bot {
     }
     if (path === "/tick") { await this.tick(); return { ok: true }; }
     if (path === "/data") return this.data();
+    if (path === "/research") {
+      if (!COINS.includes(body.symbol)) throw new Error("Unknown coin");
+      return study(await history(body.symbol));
+    }
+    if (path === "/settings") return this.settings(body);
+    if (path === "/candles" || path === "/backtest") {
+      if (!SYMBOLS.includes(body.symbol) || !["15m", "1h", "4h", "1d"].includes(body.interval))
+        throw new Error("Unknown pair or interval");
+      const rows = (await api(this.env, "/api/v3/klines", { symbol: body.symbol,
+        interval: body.interval, limit: path === "/candles" ? 80 : 1000 }));
+      if (path === "/candles") return { rows: rows.map((r) => [r[0], +r[1], +r[2], +r[3], +r[4]]) };
+      return backtest(rows.filter((r) => r[6] < Date.now()), this.s.cfg);
+    }
     if (path === "/mode") {
       if (!["off", "semi", "auto"].includes(body.mode)) throw new Error("Unknown mode");
       this.s.mode = body.mode;
@@ -78,6 +101,26 @@ export class Bot {
     throw new Error("Not found");
   }
 
+  settings(body) {
+    const cfg = { ...this.s.cfg };
+    for (const [key, [, min, max]] of Object.entries(RANGES)) {
+      const value = +body[key];
+      if (!(value >= min && value <= max)) throw new Error(`${key} must be ${min} to ${max}`);
+      cfg[key] = value;
+    }
+    cfg.pairs = SYMBOLS.filter((x) => body.pairs?.includes(x));
+    cfg.strategies = FILTERS.filter((x) => body.strategies?.includes(x));
+    if (!cfg.strategies.includes("trend") && !cfg.strategies.includes("momentum"))
+      throw new Error("Keep trend or momentum switched on");
+    if (!CHOICES.includes(body.rule)) throw new Error("Unknown strategy");
+    cfg.rule = body.rule;
+    this.s.cfg = cfg;
+    this.s.signals = {};
+    this.s.seen = {}; // re-evaluate signals with the new settings
+    this.note("settings changed");
+    return { message: "Settings saved" };
+  }
+
   async usdt() {
     const account = await this.call("/api/v3/account", { omitZeroBalances: "true" });
     return account.balances.find((b) => b.asset === "USDT") || { free: "0", locked: "0" };
@@ -89,20 +132,20 @@ export class Bot {
     if (!(stop >= 0.5 && stop <= 10 && target >= 0.5 && target <= 30))
       throw new Error("Stop 0.5-10%, target 0.5-30%");
     if (s.positions[symbol]) throw new Error(`${symbol} already open`);
-    if (Object.keys(s.positions).length >= LIMITS.maxOpen) throw new Error("Max positions open");
+    if (Object.keys(s.positions).length >= s.cfg.maxOpen) throw new Error("Max positions open");
     const balance = await this.usdt();
     const equity = +balance.free + +balance.locked +
       Object.values(s.positions).reduce((a, p) => a + (p.cost || 0), 0);
     const day = new Date().setUTCHours(0, 0, 0, 0);
     const today = s.history.filter((t) => t.time >= day).reduce((a, t) => a + t.net, 0);
-    if (today <= -equity * LIMITS.dailyLoss) throw new Error("Daily loss limit reached");
+    if (today <= (-equity * s.cfg.dailyLoss) / 100) throw new Error("Daily loss limit reached");
     const recent = s.history.slice(-LIMITS.losses);
     if (recent.length === LIMITS.losses && recent.every((t) => t.net < 0) && now - recent.at(-1).time < 86400e3)
       throw new Error("Paused after 3 losses in a row");
     if (s.history.some((t) => t.symbol === symbol && now - t.time < LIMITS.cooldown))
       throw new Error(`${symbol} cooling down`);
-    const size = Math.min(LIMITS.maxUsdt, +balance.free * 0.99,
-      (equity * LIMITS.risk) / (stop / 100 + 0.005 + 2 * FEE));
+    const size = Math.min(s.cfg.maxUsdt, +balance.free * 0.99,
+      ((equity * s.cfg.risk) / 100) / (stop / 100 + 0.005 + 2 * FEE));
     if (size < 10) throw new Error("Order would be under 10 USDT");
 
     const p = { symbol, stop, target, status: "buying", id: `cma${now}${symbol.slice(0, 3)}` };
@@ -218,14 +261,15 @@ export class Bot {
     }
     for (const symbol of SYMBOLS) {
       try {
-        const rows = (await api(this.env, "/api/v3/klines", { symbol, interval: "1h", limit: 200 }))
+        const rows = (await api(this.env, "/api/v3/klines", { symbol, interval: this.s.cfg.rule === "classic" ? "1h" : "1d", limit: 300 }))
           .filter((r) => r[6] < Date.now());
         if (this.s.seen[symbol] === rows.at(-1)[0]) continue;
-        const found = signal(rows);
+        const found = this.s.cfg.rule === "classic"
+          ? signal(rows.slice(-200), this.s.cfg.strategies) : trendSignal(rows, this.s.cfg.rule);
         this.s.signals[symbol] = { ...found, time: Date.now() };
         this.s.seen[symbol] = rows.at(-1)[0];
         if (this.s.mode !== "auto" || this.s.halted) continue;
-        if (found.action === "BUY" && !this.s.positions[symbol])
+        if (found.action === "BUY" && !this.s.positions[symbol] && this.s.cfg.pairs.includes(symbol))
           await this.buy(symbol, found.stop, found.target);
         else if (found.action === "SELL" && this.s.positions[symbol]) await this.close(symbol);
       } catch (e) {
@@ -234,20 +278,21 @@ export class Bot {
     }
   }
 
-  async data() {
-    for (const p of Object.values(this.s.positions)) await this.check(p);
-    const balance = await this.usdt();
-    const markets = [];
-    for (const symbol of SYMBOLS) {
-      const { price } = await api(this.env, "/api/v3/ticker/price", { symbol });
-      const found = this.s.signals[symbol];
-      markets.push(`${symbol} ${+price} | ${found ? `${found.action}: ${found.reasons.join(", ")}` : "waiting"}`);
+  async data() { // market data works without API keys
+    let usdt = null, problem = "API key not added yet";
+    if (this.env.BINANCE_KEY && this.env.BINANCE_SECRET) {
+      try {
+        for (const p of Object.values(this.s.positions)) await this.check(p);
+        usdt = +(await this.usdt()).free;
+        problem = "";
+      } catch (e) { problem = e.message; }
     }
-    const { mode, halted, positions, history, log } = this.s;
-    return { mode, halted, usdt: balance.free, markets, log,
-      positions: Object.values(positions).map((p) =>
-        `${p.symbol} ${p.status} qty ${p.qty} stop ${p.stopPrice} target ${p.targetPrice}`),
-      trades: history.length, wins: history.filter((t) => t.net > 0).length,
-      net: history.reduce((a, t) => a + t.net, 0).toFixed(2) };
+    const tickers = await Promise.all(SYMBOLS.map((symbol) =>
+      api(this.env, "/api/v3/ticker/24hr", { symbol })));
+    const { mode, halted, positions, history, log, signals, cfg } = this.s;
+    return { mode, halted, usdt, problem, cfg, log, history,
+      positions: Object.values(positions),
+      markets: tickers.map((t, i) => ({ symbol: SYMBOLS[i], price: +t.lastPrice,
+        change: +t.priceChangePercent, volume: +t.quoteVolume, signal: signals[SYMBOLS[i]] || null })) };
   }
 }

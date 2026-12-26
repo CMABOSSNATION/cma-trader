@@ -21,6 +21,8 @@ export default {
       try { await api(env, "/api/v3/time"); return json({ binance: "reachable" }); }
       catch (e) { return json({ error: e.message }, 502); }
     }
+    if (pathname === "/logout" && request.method === "POST")
+      return json({ ok: true }, 200, { "Set-Cookie": "s=; Max-Age=0; HttpOnly; Secure; SameSite=Strict; Path=/" });
     if (!env.PASSWORD || env.PASSWORD.length < 16) return json({ error: "Set a PASSWORD secret of 16+ characters" }, 500);
     if (request.method === "POST" && request.headers.get("X-CMA") !== "1") return json({ error: "Bad origin" }, 403);
     if (pathname === "/tick") return json({ error: "Not found" }, 404); // schedule only
